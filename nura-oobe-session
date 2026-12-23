@@ -1,0 +1,55 @@
+#!/bin/sh
+# Session wrapper for Nura OOBE (invoked by duranium-firstboot.service before
+# display-manager.service starts).
+set -u
+
+OOBE_BIN="/usr/libexec/nura-oobe/nura-oobe"
+RUNTIME_DIR="/run/nura-oobe"
+
+mkdir -p "$RUNTIME_DIR"
+chmod 700 "$RUNTIME_DIR"
+
+export XDG_RUNTIME_DIR="$RUNTIME_DIR"
+export HOME="$RUNTIME_DIR"
+export QML_DISABLE_DISK_CACHE=1
+export QT_QUICK_CONTROLS_STYLE=Basic
+export QT_SCALE_FACTOR="${NURA_OOBE_SCALE:-1.5}"
+export QT_QPA_EGLFS_INTEGRATION=eglfs_kms
+export QT_QPA_EGLFS_HIDECURSOR=1
+export QT_QPA_EGLFS_PHYSICAL_WIDTH=68
+export QT_QPA_EGLFS_PHYSICAL_HEIGHT=109
+
+# Ensure Plymouth is not holding DRM master
+if command -v plymouth >/dev/null 2>&1; then
+	plymouth quit --wait 2>/dev/null || true
+fi
+
+# Wait briefly for DRM card0 / framebuffer to appear on cold boot
+tries=0
+while [ ! -e /dev/dri/card0 ] && [ ! -e /dev/fb0 ] && [ "$tries" -lt 40 ]; do
+	sleep 0.1
+	tries=$((tries + 1))
+done
+
+# 1. Preferred: GPU-accelerated Qt6 EGLFS KMS with libinput touch
+if [ -n "${NURA_OOBE_PLATFORM:-}" ]; then
+	QT_QPA_PLATFORM="$NURA_OOBE_PLATFORM" "$OOBE_BIN"
+	rc=$?
+else
+	QT_QPA_PLATFORM=eglfs "$OOBE_BIN"
+	rc=$?
+	# 2. Fallback: software LinuxFB + libinput/evdevtouch if EGLFS fails before completion
+	if [ "$rc" -ne 0 ] && [ ! -f /etc/default_user ]; then
+		echo "[nura-oobe] eglfs exited with $rc; retrying on linuxfb" >&2
+		QT_QPA_PLATFORM=linuxfb:fb=/dev/fb0 "$OOBE_BIN" -plugin libinput
+		rc=$?
+	fi
+fi
+
+# 3. Last-resort safety net: stock f0rmz first-boot script if OOBE could not complete
+if [ ! -f /etc/default_user ] && [ -x /usr/libexec/duranium/first-boot ]; then
+	echo "[nura-oobe] /etc/default_user still missing (rc=$rc); falling back to stock first-boot" >&2
+	exec /usr/libexec/duranium/first-boot
+fi
+
+exit "$rc"

@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""First-boot provisioning backend for Nura OOBE.
+
+Reads a single JSON configuration object from stdin (never passes secrets on
+command-line arguments) and applies user account, locale/Chinese desktop
+settings, container mirror preference, rootless container subids, and optional
+LUKS2 passphrase enrollment.
+"""
+
+import argparse
+import json
+import os
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+RESERVED_USERS = {
+    "root", "daemon", "bin", "sys", "sync", "adm", "lp", "mail", "news",
+    "uucp", "operator", "man", "nobody", "nogroup", "sshd", "polkitd",
+    "messagebus", "dbus", "avahi",
+}
+
+LOCALE_MAP = {
+    "zh_CN": ("zh_CN.UTF-8", "zh_CN:zh"),
+    "zh_TW": ("zh_TW.UTF-8", "zh_TW:zh"),
+    "en_US": ("en_US.UTF-8", "en_US:en"),
+}
+
+DEFAULT_GROUPS = [
+    "audio", "input", "netdev", "plugdev", "video", "wheel", "render", "kvm",
+]
+
+
+def emit_progress(pct: int, msg: str) -> None:
+    print(f"@@PROGRESS:{pct}:{msg}", flush=True)
+
+
+def emit_error(msg: str) -> None:
+    print(f"@@ERROR:{msg}", flush=True)
+
+
+def atomic_write_text(path: Path, text: str, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def validate_username(username: str) -> Optional[str]:
+    if not username or not USERNAME_RE.match(username):
+        return "Invalid username format"
+    if username in RESERVED_USERS:
+        return "Username is reserved"
+    return None
+
+
+def existing_groups(etc_group_path: Path) -> List[str]:
+    present = set()
+    if etc_group_path.exists():
+        for line in etc_group_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            parts = line.split(":")
+            if parts and parts[0]:
+                present.add(parts[0])
+    return [g for g in DEFAULT_GROUPS if g in present]
+
+
+def ensure_subid_entry(path: Path, username: str, span: int = 65536) -> bool:
+    lines: List[str] = []
+    used: List[Tuple[int, int]] = []
+    if path.exists():
+        for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            lines.append(raw)
+            s = raw.strip()
+            if not s or s.startswith("#"):
+                continue
+            parts = s.split(":")
+            if len(parts) >= 3:
+                if parts[0] == username:
+                    return False
+                try:
+                    start = int(parts[1])
+                    length = int(parts[2])
+                    used.append((start, start + length))
+                except ValueError:
+                    pass
+    cand = 100000
+    while any(not (cand + span <= a or cand >= b) for a, b in used):
+        cand += span
+    lines.append(f"{username}:{cand}:{span}")
+    atomic_write_text(path, "\n".join(lines) + "\n", 0o644)
+    return True
+
+
+def write_locale_files(
+    root: Path,
+    language: str,
+    timezone: str,
+    home_dir: Optional[Path] = None,
+    uid: Optional[int] = None,
+    gid: Optional[int] = None,
+) -> None:
+    lang_code, language_chain = LOCALE_MAP.get(language, LOCALE_MAP["en_US"])
+
+    locale_conf = f"LANG={lang_code}\nLANGUAGE={language_chain}\n"
+    atomic_write_text(root / "etc/locale.conf", locale_conf, 0o644)
+
+    # Update timezone symlink when valid zoneinfo exists
+    tz_clean = (timezone or "").strip().lstrip("/")
+    if tz_clean and ".." not in tz_clean:
+        zone_file = root / "usr/share/zoneinfo" / tz_clean
+        if zone_file.exists():
+            localtime = root / "etc/localtime"
+            localtime.parent.mkdir(parents=True, exist_ok=True)
+            if localtime.is_symlink() or localtime.exists():
+                localtime.unlink()
+            localtime.symlink_to(f"../usr/share/zoneinfo/{tz_clean}")
+
+    # Configure KDE Plasma Mobile user locale so first login starts in the chosen language
+    if home_dir is not None:
+        cfg_dir = home_dir / ".config"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        plasma_localerc = cfg_dir / "plasma-localerc"
+        plasma_content = (
+            "[Formats]\n"
+            f"LANG={lang_code}\n\n"
+            "[Translations]\n"
+            f"LANGUAGE={language_chain}\n"
+        )
+        atomic_write_text(plasma_localerc, plasma_content, 0o644)
+        if uid is not None and gid is not None:
+            os.chown(cfg_dir, uid, gid)
+            os.chown(plasma_localerc, uid, gid)
+
+
+def write_mirror_preference(
+    root: Path,
+    use_china_mirror: bool,
+    home_dir: Optional[Path] = None,
+    uid: Optional[int] = None,
+    gid: Optional[int] = None,
+) -> None:
+    mode = "tuna" if use_china_mirror else "official"
+    atomic_write_text(root / "etc/nura-tricks/mirror-mode", f"{mode}\n", 0o644)
+    if home_dir is not None:
+        user_cfg_dir = home_dir / ".config/nura-tricks"
+        user_cfg_dir.mkdir(parents=True, exist_ok=True)
+        user_mirror = user_cfg_dir / "mirror-mode"
+        atomic_write_text(user_mirror, f"{mode}\n", 0o644)
+        if uid is not None and gid is not None:
+            os.chown(home_dir / ".config", uid, gid)
+            os.chown(user_cfg_dir, uid, gid)
+            os.chown(user_mirror, uid, gid)
+
+
+def detect_luks_device() -> Optional[str]:
+    proc = subprocess.run(
+        ["findmnt", "-n", "-o", "SOURCE", "/"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    src = proc.stdout.strip()
+    if not src.startswith("/dev/mapper/"):
+        return None
+    dm_name = src.removeprefix("/dev/mapper/")
+    st = subprocess.run(
+        ["cryptsetup", "status", dm_name],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    for line in st.stdout.splitlines():
+        m = re.match(r"^\s*device:\s*(\S+)", line)
+        if m:
+            return m.group(1)
+    return None
+
+
+def enroll_luks_passphrase(passphrase: str) -> None:
+    luks_dev = detect_luks_device()
+    if not luks_dev:
+        raise RuntimeError("Unable to locate underlying LUKS2 device for /")
+
+    run_dir = Path("/run/nura-oobe")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(run_dir, 0o700)
+    fd, key_path = tempfile.mkstemp(prefix="luks-", dir=str(run_dir))
+    try:
+        os.chmod(key_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(passphrase)
+            f.flush()
+        proc = subprocess.run(
+            [
+                "systemd-run",
+                "--pipe",
+                "--wait",
+                f"--property=LoadCredential=cryptenroll.new-passphrase:{key_path}",
+                "--",
+                "systemd-cryptenroll",
+                "--unlock-key-file=/dev/null",
+                "--wipe-slot=empty",
+                "--password",
+                luks_dev,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            raise RuntimeError(f"systemd-cryptenroll failed (exit {proc.returncode}): {detail}")
+    finally:
+        try:
+            # Overwrite temporary secret file before unlinking
+            with open(key_path, "wb") as f:
+                f.write(b"\x00" * 64)
+                f.flush()
+            os.unlink(key_path)
+        except OSError:
+            pass
+
+
+def apply_config(cfg: Dict[str, object], root: Path = Path("/"), dry_run: bool = False) -> int:
+    username = str(cfg.get("username") or "").strip()
+    password = str(cfg.get("password") or "")
+    language = str(cfg.get("language") or "zh_CN").strip()
+    timezone = str(cfg.get("timezone") or "Asia/Shanghai").strip()
+    fde_passphrase = str(cfg.get("fde_passphrase") or "")
+    china_mirror = bool(cfg.get("container_china_mirror", True))
+
+    err = validate_username(username)
+    if err:
+        emit_error(err)
+        return 2
+    if len(password) < 4:
+        emit_error("Password must be at least 4 characters")
+        return 2
+    if fde_passphrase and len(fde_passphrase) < 4:
+        emit_error("Disk encryption passphrase must be at least 4 characters")
+        return 2
+
+    is_zh = language in ("zh_CN", "zh_TW")
+
+    emit_progress(15, "正在创建本地账户…" if is_zh else "Creating user account...")
+    groups = existing_groups(root / "etc/group")
+    shell = "/bin/bash" if (root / "bin/bash").exists() or (root / "usr/bin/bash").exists() else "/bin/sh"
+
+    home_dir: Optional[Path] = None
+    uid: Optional[int] = None
+    gid: Optional[int] = None
+
+    if dry_run:
+        home_dir = root / "home" / username
+        home_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        # Check if user already exists (e.g. retry after partial error)
+        user_exists = False
+        try:
+            pw = pwd.getpwnam(username)
+            user_exists = True
+            home_dir = Path(pw.pw_dir)
+            uid = pw.pw_uid
+            gid = pw.pw_gid
+        except KeyError:
+            pass
+
+        if not user_exists:
+            cmd = [
+                "useradd",
+                "--create-home",
+                "--user-group",
+                "--shell",
+                shell,
+            ]
+            if groups:
+                cmd += ["--groups", ",".join(groups)]
+            cmd.append(username)
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode != 0:
+                emit_error(f"useradd failed: {(proc.stderr or proc.stdout).strip()}")
+                return 1
+            pw = pwd.getpwnam(username)
+            home_dir = Path(pw.pw_dir)
+            uid = pw.pw_uid
+            gid = pw.pw_gid
+
+        emit_progress(32, "正在设置账户密码…" if is_zh else "Setting account password...")
+        chp = subprocess.run(
+            ["chpasswd"],
+            input=f"{username}:{password}\n",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if chp.returncode != 0:
+            emit_error(f"chpasswd failed: {(chp.stderr or chp.stdout).strip()}")
+            return 1
+
+    emit_progress(48, "正在配置容器权限与软件源…" if is_zh else "Configuring container runtime & mirrors...")
+    ensure_subid_entry(root / "etc/subuid", username)
+    ensure_subid_entry(root / "etc/subgid", username)
+    write_mirror_preference(root, china_mirror, home_dir=home_dir, uid=uid, gid=gid)
+
+    emit_progress(62, "正在配置系统语言与时区…" if is_zh else "Applying language and timezone...")
+    write_locale_files(root, language, timezone, home_dir=home_dir, uid=uid, gid=gid)
+
+    if fde_passphrase:
+        emit_progress(76, "正在更新磁盘加密解锁密码…" if is_zh else "Enrolling disk encryption passphrase...")
+        if not dry_run:
+            enroll_luks_passphrase(fde_passphrase)
+
+    emit_progress(90, "正在完成系统初始化…" if is_zh else "Finalizing first-boot configuration...")
+    atomic_write_text(root / "etc/default_user", f"{username}\n", 0o644)
+
+    if not dry_run and shutil.which("systemctl"):
+        subprocess.run(["systemctl", "daemon-reload"], check=False)
+
+    emit_progress(100, "配置完成！" if is_zh else "Setup complete!")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Nura OOBE system provisioning backend")
+    parser.add_argument("--root", default="/", help="Target root directory (for tests)")
+    parser.add_argument("--dry-run", action="store_true", help="Skip system commands (for tests)")
+    args = parser.parse_args()
+
+    raw = sys.stdin.read()
+    if not raw.strip():
+        emit_error("Empty configuration payload")
+        return 2
+    try:
+        cfg = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        emit_error(f"Invalid JSON payload: {exc}")
+        return 2
+
+    try:
+        return apply_config(cfg, root=Path(args.root), dry_run=args.dry_run)
+    except Exception as exc:
+        emit_error(str(exc))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
