@@ -149,6 +149,61 @@ def write_locale_files(
             os.chown(plasma_localerc, uid, gid)
 
 
+def write_plasma_initial_start_done(
+    home_dir: Optional[Path],
+    uid: Optional[int] = None,
+    gid: Optional[int] = None,
+) -> None:
+    """Skip redundant plasma-mobile-initial-start after Nura OOBE completes.
+
+    KDE Plasma Mobile's initial-start cellular module binds RadioDelegate.checked
+    to activeConnectionUni and invokes activateProfile() in onCheckedChanged,
+    causing a rapid disconnect/reconnect loop on already-connected SIMs that can
+    wedge the MT6789 modem PDN state.
+    """
+    if home_dir is None:
+        return
+    cfg_dir = home_dir / ".config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    rc_path = cfg_dir / "plasmamobilerc"
+
+    lines: List[str] = []
+    if rc_path.exists():
+        lines = rc_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+
+    in_section = False
+    found_section = False
+    found_key = False
+    out: List[str] = []
+    for raw in lines:
+        stripped = raw.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_section and not found_key:
+                out.append("wizardRun=true")
+                found_key = True
+            in_section = stripped == "[InitialStart]"
+            if in_section:
+                found_section = True
+            out.append(raw)
+        elif in_section and stripped.startswith("wizardRun="):
+            out.append("wizardRun=true")
+            found_key = True
+        else:
+            out.append(raw)
+
+    if in_section and not found_key:
+        out.append("wizardRun=true")
+    elif not found_section:
+        if out and out[-1].strip():
+            out.append("")
+        out.extend(["[InitialStart]", "wizardRun=true"])
+
+    atomic_write_text(rc_path, "\n".join(out) + "\n", 0o600)
+    if uid is not None and gid is not None:
+        os.chown(cfg_dir, uid, gid)
+        os.chown(rc_path, uid, gid)
+
+
 def write_mirror_preference(
     root: Path,
     use_china_mirror: bool,
@@ -321,6 +376,7 @@ def apply_config(cfg: Dict[str, object], root: Path = Path("/"), dry_run: bool =
 
     emit_progress(62, "正在配置系统语言与时区…" if is_zh else "Applying language and timezone...")
     write_locale_files(root, language, timezone, home_dir=home_dir, uid=uid, gid=gid)
+    write_plasma_initial_start_done(home_dir=home_dir, uid=uid, gid=gid)
 
     if fde_passphrase:
         emit_progress(76, "正在更新磁盘加密解锁密码…" if is_zh else "Enrolling disk encryption passphrase...")

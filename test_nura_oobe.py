@@ -62,6 +62,9 @@ class TestNuraOobeApply(unittest.TestCase):
             self.assertIn("LANG=zh_CN.UTF-8", plasma_rc)
             self.assertIn("LANGUAGE=zh_CN:zh", plasma_rc)
 
+            mobile_rc = (root / "home/alice/.config/plasmamobilerc").read_text(encoding="utf-8")
+            self.assertIn("[InitialStart]\nwizardRun=true\n", mobile_rc)
+
             self.assertEqual(
                 (root / "etc/nura-tricks/mirror-mode").read_text(encoding="utf-8"),
                 "tuna\n",
@@ -93,6 +96,21 @@ class TestNuraOobeApply(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual((root / "etc/nura-tricks/mirror-mode").read_text(encoding="utf-8"), "official\n")
             self.assertIn("LANG=en_US.UTF-8", (root / "etc/locale.conf").read_text(encoding="utf-8"))
+            self.assertIn(
+                "[InitialStart]\nwizardRun=true\n",
+                (root / "home/bob/.config/plasmamobilerc").read_text(encoding="utf-8"),
+            )
+
+    def test_preserves_existing_plasmamobilerc_sections(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            rc = home / ".config/plasmamobilerc"
+            rc.parent.mkdir(parents=True)
+            rc.write_text("[General]\nnavigationPanelEnabled=false\n", encoding="utf-8")
+            oobe_apply.write_plasma_initial_start_done(home)
+            txt = rc.read_text(encoding="utf-8")
+            self.assertIn("[General]\nnavigationPanelEnabled=false\n", txt)
+            self.assertIn("[InitialStart]\nwizardRun=true\n", txt)
 
     def test_rejects_short_password(self):
         with tempfile.TemporaryDirectory() as td:
