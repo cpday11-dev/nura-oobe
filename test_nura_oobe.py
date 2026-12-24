@@ -65,6 +65,9 @@ class TestNuraOobeApply(unittest.TestCase):
             mobile_rc = (root / "home/alice/.config/plasmamobilerc").read_text(encoding="utf-8")
             self.assertIn("[InitialStart]\nwizardRun=true\n", mobile_rc)
 
+            keyboard_rc = (root / "home/alice/.config/plasmakeyboardrc").read_text(encoding="utf-8")
+            self.assertIn("[General]\nenabledLocales=zh_CN,en_US\n", keyboard_rc)
+
             self.assertEqual(
                 (root / "etc/nura-tricks/mirror-mode").read_text(encoding="utf-8"),
                 "tuna\n",
@@ -100,6 +103,39 @@ class TestNuraOobeApply(unittest.TestCase):
                 "[InitialStart]\nwizardRun=true\n",
                 (root / "home/bob/.config/plasmamobilerc").read_text(encoding="utf-8"),
             )
+            self.assertFalse((root / "home/bob/.config/plasmakeyboardrc").exists())
+
+    def test_apply_zh_tw_sets_chinese_and_english_keyboard(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "etc").mkdir(parents=True)
+            rc = oobe_apply.apply_config(
+                {
+                    "language": "zh_TW",
+                    "timezone": "Asia/Taipei",
+                    "username": "carol",
+                    "password": "password123",
+                    "fde_passphrase": "",
+                    "container_china_mirror": False,
+                },
+                root=root,
+                dry_run=True,
+            )
+            self.assertEqual(rc, 0)
+            keyboard_rc = (root / "home/carol/.config/plasmakeyboardrc").read_text(encoding="utf-8")
+            self.assertIn("[General]\nenabledLocales=zh_TW,en_US\n", keyboard_rc)
+
+    def test_preserves_existing_plasmakeyboardrc_keys(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            rc = home / ".config/plasmakeyboardrc"
+            rc.parent.mkdir(parents=True)
+            rc.write_text("[General]\nvibrationEnabled=true\nvibrationMs=30\n", encoding="utf-8")
+            oobe_apply.write_plasma_keyboard_locales("zh_CN", home)
+            txt = rc.read_text(encoding="utf-8")
+            self.assertIn("vibrationEnabled=true\n", txt)
+            self.assertIn("vibrationMs=30\n", txt)
+            self.assertIn("enabledLocales=zh_CN,en_US\n", txt)
 
     def test_preserves_existing_plasmamobilerc_sections(self):
         with tempfile.TemporaryDirectory() as td:
